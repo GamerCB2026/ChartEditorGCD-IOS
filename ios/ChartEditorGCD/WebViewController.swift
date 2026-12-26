@@ -4,6 +4,7 @@ import WebKit
 final class WebViewController: UIViewController, WKUIDelegate, WKNavigationDelegate {
     private var webView: WKWebView!
     private let bridge = GCDBridge()
+    private let oggDecoder = OggDecoder()
     private let scheme = AssetSchemeHandler()
     private var popups: [(container: UIView, webView: WKWebView)] = []
 
@@ -21,6 +22,7 @@ final class WebViewController: UIViewController, WKUIDelegate, WKNavigationDeleg
         cfg.setURLSchemeHandler(scheme, forURLScheme: "gcd")
         cfg.userContentController.addUserScript(GCDBridge.userScript)
         cfg.userContentController.add(bridge, name: "gcd")
+        cfg.userContentController.addScriptMessageHandler(oggDecoder, contentWorld: .page, name: "gcdOgg")
 
         let wv = WKWebView(frame: .zero, configuration: cfg)
         configureWebView(wv)
@@ -67,7 +69,6 @@ final class WebViewController: UIViewController, WKUIDelegate, WKNavigationDeleg
             return nil
         }
 
-        // Mantener el mismo WKWebViewConfiguration para que window.opener y postMessage funcionen.
         let container = UIView(frame: .zero)
         container.translatesAutoresizingMaskIntoConstraints = false
         container.backgroundColor = .black
@@ -76,7 +77,6 @@ final class WebViewController: UIViewController, WKUIDelegate, WKNavigationDeleg
         configureWebView(child)
         container.addSubview(child)
 
-        // Botón cerrar (✕) arriba a la izquierda (Test Song reserva 50px en html.gcd-apk)
         let closeBtn = UIButton(type: .system)
         closeBtn.translatesAutoresizingMaskIntoConstraints = false
         closeBtn.setTitle("✕", for: .normal)

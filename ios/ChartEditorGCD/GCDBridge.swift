@@ -55,6 +55,101 @@ final class GCDBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDelegat
             try { window.webkit.messageHandlers.gcd.postMessage(Object.assign({t:name}, payload||{})); } catch(e) {}
           }
 
+          // ---- 1. Rastrear y desbloquear TODOS los AudioContext en iOS (Chart, Camera, Test Song) ----
+          var trackedCtxs = [];
+          window.__gcdAudioContexts = trackedCtxs;
+          function wrapAudioContext(Ctor) {
+            if (!Ctor || Ctor.__gcdWrapped) return Ctor;
+            var Wrapped = function(opts) {
+              var ctx = opts !== undefined ? new Ctor(opts) : new Ctor();
+              trackedCtxs.push(ctx);
+              return ctx;
+            };
+            Wrapped.prototype = Ctor.prototype;
+            Object.setPrototypeOf(Wrapped, Ctor);
+            Wrapped.__gcdWrapped = true;
+            return Wrapped;
+          }
+          try {
+            if (window.AudioContext) window.AudioContext = wrapAudioContext(window.AudioContext);
+            if (window.webkitAudioContext) window.webkitAudioContext = wrapAudioContext(window.webkitAudioContext);
+          } catch (e) {}
+
+          function unlockAllAudio() {
+            for (var i = 0; i < trackedCtxs.length; i++) {
+              var c = trackedCtxs[i];
+              if (!c) continue;
+              try {
+                if (c.state !== 'running' && typeof c.resume === 'function') {
+                  c.resume().catch(function(){});
+                }
+                if (!c.__gcdUnlocked && typeof c.createBuffer === 'function') {
+                  var b = c.createBuffer(1, 1, 22050);
+                  var s = c.createBufferSource();
+                  s.buffer = b;
+                  s.connect(c.destination);
+                  s.start(0);
+                  c.__gcdUnlocked = true;
+                }
+              } catch (e) {}
+            }
+          }
+          window.addEventListener('touchstart', unlockAllAudio, { passive: true, capture: true });
+          window.addEventListener('touchend', unlockAllAudio, { passive: true, capture: true });
+          window.addEventListener('pointerdown', unlockAllAudio, { passive: true, capture: true });
+          window.addEventListener('click', unlockAllAudio, { passive: true, capture: true });
+
+          // ---- 2. Decodificador nativo .ogg (stb_vorbis arm64) transparente en decodeAudioData ----
+          function abToBase64(ab) {
+            var u8 = new Uint8Array(ab);
+            var chunk = 0x8000;
+            var parts = [];
+            for (var i = 0; i < u8.length; i += chunk) {
+              parts.push(String.fromCharCode.apply(null, u8.subarray(i, Math.min(i + chunk, u8.length))));
+            }
+            return btoa(parts.join(''));
+          }
+          function base64ToAb(b64) {
+            var bin = atob(b64);
+            var len = bin.length;
+            var u8 = new Uint8Array(len);
+            for (var i = 0; i < len; i++) u8[i] = bin.charCodeAt(i);
+            return u8.buffer;
+          }
+          function isOggBytes(ab) {
+            if (!ab || ab.byteLength < 4) return false;
+            var u8 = new Uint8Array(ab, 0, 4);
+            return u8[0] === 0x4F && u8[1] === 0x67 && u8[2] === 0x67 && u8[3] === 0x53; // "OggS"
+          }
+          try {
+            var BaseCtx = window.BaseAudioContext || window.AudioContext || window.webkitAudioContext;
+            if (BaseCtx && BaseCtx.prototype && BaseCtx.prototype.decodeAudioData && !BaseCtx.prototype.__gcdOggPatched) {
+              var origDecode = BaseCtx.prototype.decodeAudioData;
+              BaseCtx.prototype.__gcdOggPatched = true;
+              BaseCtx.prototype.decodeAudioData = function(audioData, successCb, errorCb) {
+                var self = this;
+                if (isOggBytes(audioData) && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.gcdOgg) {
+                  var p = Promise.resolve().then(function() {
+                    var b64 = abToBase64(audioData);
+                    return window.webkit.messageHandlers.gcdOgg.postMessage(b64);
+                  }).then(function(wavB64) {
+                    var wavAb = base64ToAb(wavB64);
+                    return new Promise(function(ok, bad) {
+                      var r = origDecode.call(self, wavAb, ok, bad);
+                      if (r && typeof r.then === 'function') r.then(ok, bad);
+                    });
+                  });
+                  if (typeof successCb === 'function' || typeof errorCb === 'function') {
+                    p.then(function(buf) { if (successCb) successCb(buf); }, function(err) { if (errorCb) errorCb(err); });
+                  }
+                  return p;
+                }
+                return origDecode.apply(self, arguments);
+              };
+            }
+          } catch (e) {}
+
+          // ---- 3. API window.GCDAndroid ----
           var dlSeq = 0;
           window.GCDAndroid = {
             isAndroidApp: function(){ return true; },
@@ -84,8 +179,8 @@ final class GCDBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDelegat
             }
           };
 
-          // ---- Descargas blob:/data: -> Hoja de compartir / Guardar en Archivos de iOS ----
-          var CHUNK = 1536 * 1024; // 1.5 MB (múltiplo de 3 para base64, bajo pico de RAM en iPhone 8 Plus)
+          // ---- 4. Descargas blob:/data: -> Hoja de compartir / Guardar en Archivos de iOS ----
+          var CHUNK = 1536 * 1024;
           function leerTrozo(blob) {
             return new Promise(function (ok, fail) {
               var fr = new FileReader();
@@ -122,7 +217,7 @@ final class GCDBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDelegat
             if (esDescargaLocal(a)) { ev.preventDefault(); ev.stopPropagation(); guardar(a.href, a.getAttribute('download')); }
           }, true);
 
-          // ---- Selector de carpetas (<input webkitdirectory>) + compatibilidad accept .ogg/.fnfc en iOS ----
+          // ---- 5. Selector de carpetas (<input webkitdirectory>) + inputs desconectados + accept iOS ----
           var seq = 0, pendientes = {};
           function esCarpeta(inp) {
             return !!(inp && inp.tagName === 'INPUT' && String(inp.type).toLowerCase() === 'file' &&
@@ -136,14 +231,25 @@ final class GCDBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDelegat
           function relajarAcceptIOS(inp) {
             if (!inp || inp.tagName !== 'INPUT' || String(inp.type).toLowerCase() !== 'file') return;
             var acc = inp.getAttribute('accept') || '';
-            if (/\\.(ogg|fnfc|hxc|hx|lua|astc|frag|vert)\\b|audio\\/ogg/i.test(acc)) {
+            if (/\\.(ogg|fnfc|fnfs|zip|astc|ktx2?|dds|hxc|hx|lua|frag|vert|xml|txt|json)\\b|audio\\/ogg/i.test(acc)) {
               inp.removeAttribute('accept');
             }
+          }
+          function asegurarEnDOM(inp) {
+            if (!inp || inp.isConnected || !document.body) return;
+            inp.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;';
+            document.body.appendChild(inp);
+            var limpiar = function () { setTimeout(function () { try { if (inp.parentNode) inp.parentNode.removeChild(inp); } catch (e) {} }, 1500); };
+            inp.addEventListener('change', limpiar, { once: true });
+            setTimeout(limpiar, 60000);
           }
           var clickInput = HTMLInputElement.prototype.click;
           HTMLInputElement.prototype.click = function () {
             if (esCarpeta(this)) { abrirCarpeta(this); return; }
-            relajarAcceptIOS(this);
+            if (String(this.type).toLowerCase() === 'file') {
+              relajarAcceptIOS(this);
+              asegurarEnDOM(this);
+            }
             return clickInput.apply(this, arguments);
           };
           document.addEventListener('click', function (ev) {
@@ -211,24 +317,13 @@ final class GCDBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDelegat
             });
           };
 
-          // ---- Bloqueo de orientación ----
+          // ---- 6. Bloqueo de orientación ----
           try {
             if (window.screen && screen.orientation) {
               screen.orientation.lock = function (o) { window.GCDAndroid.lockOrientation(String(o || 'any')); return Promise.resolve(); };
               screen.orientation.unlock = function () { window.GCDAndroid.lockOrientation('any'); };
             }
           } catch (e) {}
-
-          // ---- Desbloqueo automático de AudioContext en iOS al primer toque ----
-          function unlockAudio() {
-            try {
-              if (window.audioCtx && window.audioCtx.state === 'suspended' && typeof window.audioCtx.resume === 'function') {
-                window.audioCtx.resume().catch(function(){});
-              }
-            } catch (e) {}
-          }
-          window.addEventListener('touchstart', unlockAudio, { passive: true, capture: true });
-          window.addEventListener('click', unlockAudio, { passive: true, capture: true });
         })();
         """
         return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false)
@@ -401,7 +496,7 @@ final class GCDBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDelegat
         }
     }
 
-    // MARK: - Folder Picker (UIDocumentPickerViewController)
+    // MARK: - Folder Picker (UIDocumentPickerViewController) con resolución de symlinks /private/var
 
     private func pickFolder(id: Int, from wv: WKWebView?) {
         DispatchQueue.main.async { [weak self] in
@@ -434,7 +529,8 @@ final class GCDBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDelegat
             var files: [URL] = []
             var meta: [[String: Any]] = []
             let fm = FileManager.default
-            let rootPath = rootURL.standardizedFileURL.path
+            let rootResolved = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let rootRaw = rootURL.standardizedFileURL.path
             let rootName = rootURL.lastPathComponent
 
             if let enumerator = fm.enumerator(at: rootURL, includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
@@ -442,14 +538,19 @@ final class GCDBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDelegat
                 for case let itemURL as URL in enumerator {
                     let vals = try? itemURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey])
                     guard vals?.isRegularFile == true else { continue }
-                    let full = itemURL.standardizedFileURL.path
-                    var rel = full
-                    if rel.hasPrefix(rootPath) {
-                        rel = String(rel.dropFirst(rootPath.count))
-                        while rel.hasPrefix("/") { rel = String(rel.dropFirst()) }
+                    let fullResolved = itemURL.resolvingSymlinksInPath().standardizedFileURL.path
+                    let fullRaw = itemURL.standardizedFileURL.path
+                    var rel: String
+                    if fullResolved.hasPrefix(rootResolved) {
+                        rel = String(fullResolved.dropFirst(rootResolved.count))
+                    } else if fullRaw.hasPrefix(rootRaw) {
+                        rel = String(fullRaw.dropFirst(rootRaw.count))
                     } else {
                         rel = itemURL.lastPathComponent
                     }
+                    while rel.hasPrefix("/") { rel = String(rel.dropFirst()) }
+                    if rel.isEmpty { rel = itemURL.lastPathComponent }
+
                     let mtime = Int64((vals?.contentModificationDate?.timeIntervalSince1970 ?? Date().timeIntervalSince1970) * 1000.0)
                     files.append(itemURL)
                     meta.append([

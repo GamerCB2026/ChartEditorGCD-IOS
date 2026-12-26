@@ -55,6 +55,7 @@ enum PackCrypto {
     }
 
     /// Resuelve un binario de Test Song desde Bundle.main/tsbin/ (case-insensitive, sin descifrar ni copiar a RAM).
+    /// Si Test Song pide .ogg y en tsbin está su equivalente .m4a (AAC hardware iOS), lo sirve transparentemente.
     static func tsBinURL(for rel: String) -> URL? {
         var clean = rel.removingPercentEncoding ?? rel
         while clean.hasPrefix("/") { clean = String(clean.dropFirst()) }
@@ -63,7 +64,18 @@ enum PackCrypto {
         guard !clean.isEmpty, !clean.contains("..") else { return nil }
 
         let map = loadTsBinMap()
-        guard let real = map[clean.lowercased()],
+        let low = clean.lowercased()
+        let resolved: String?
+        if let exact = map[low] {
+            resolved = exact
+        } else if low.hasSuffix(".ogg") {
+            let m4aKey = String(low.dropLast(4)) + ".m4a"
+            resolved = map[m4aKey]
+        } else {
+            resolved = nil
+        }
+
+        guard let real = resolved,
               let base = Bundle.main.resourceURL?.appendingPathComponent("tsbin", isDirectory: true) else {
             return nil
         }
