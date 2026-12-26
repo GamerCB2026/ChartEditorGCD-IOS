@@ -1,7 +1,7 @@
 import Foundation
 import CryptoKit
 
-/// Pack cifrado GCDP2 (AES-GCM). Clave ofuscada (A XOR B), igual que el APK.
+/// Pack cifrado GCDP2 (AES-GCM) + acceso directo a tsbin (Test Song en streaming sin pico de RAM).
 enum PackCrypto {
     private static let A: [UInt8] = [
         0x91, 0x22, 0x91, 0x7C, 0x24, 0xC6, 0xA8, 0x0D, 0xE5, 0x57, 0xE8, 0x31, 0xE1, 0x49, 0xAA, 0x46,
@@ -15,6 +15,7 @@ enum PackCrypto {
 
     private static let lock = NSLock()
     private static var index: Index?
+    private static var tsBinMap: [String: String]?
 
     private static func key() -> SymmetricKey {
         var k = [UInt8](repeating: 0, count: 32)
@@ -51,6 +52,40 @@ enum PackCrypto {
             return try decryptRange(ix.raw, off: ix.bodyOffset + ol.off, len: ol.len)
         }
         throw PackError.missing(path)
+    }
+
+    /// Resuelve un binario de Test Song desde Bundle.main/tsbin/ (case-insensitive, sin descifrar ni copiar a RAM).
+    static func tsBinURL(for rel: String) -> URL? {
+        var clean = rel.removingPercentEncoding ?? rel
+        while clean.hasPrefix("/") { clean = String(clean.dropFirst()) }
+        if let q = clean.firstIndex(of: "?") { clean = String(clean[..<q]) }
+        if let h = clean.firstIndex(of: "#") { clean = String(clean[..<h]) }
+        guard !clean.isEmpty, !clean.contains("..") else { return nil }
+
+        let map = loadTsBinMap()
+        guard let real = map[clean.lowercased()],
+              let base = Bundle.main.resourceURL?.appendingPathComponent("tsbin", isDirectory: true) else {
+            return nil
+        }
+        let url = base.appendingPathComponent(real)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    private static func loadTsBinMap() -> [String: String] {
+        lock.lock(); defer { lock.unlock() }
+        if let tsBinMap { return tsBinMap }
+        var map: [String: String] = [:]
+        if let listURL = Bundle.main.url(forResource: "tsbin", withExtension: "lst"),
+           let text = try? String(contentsOf: listURL, encoding: .utf8) {
+            for rawLine in text.split(whereSeparator: .isNewline) {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !line.isEmpty {
+                    map[line.lowercased()] = line
+                }
+            }
+        }
+        tsBinMap = map
+        return map
     }
 
     private static func loadIndex() throws -> Index {

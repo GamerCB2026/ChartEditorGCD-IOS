@@ -5,6 +5,7 @@ final class WebViewController: UIViewController, WKUIDelegate, WKNavigationDeleg
     private var webView: WKWebView!
     private let bridge = GCDBridge()
     private let scheme = AssetSchemeHandler()
+    private var popups: [(container: UIView, webView: WKWebView)] = []
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -13,6 +14,8 @@ final class WebViewController: UIViewController, WKUIDelegate, WKNavigationDeleg
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
+        cfg.allowsAirPlayForMediaPlayback = true
+        cfg.allowsPictureInPictureMediaPlayback = false
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = true
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
         cfg.setURLSchemeHandler(scheme, forURLScheme: "gcd")
@@ -20,14 +23,7 @@ final class WebViewController: UIViewController, WKUIDelegate, WKNavigationDeleg
         cfg.userContentController.add(bridge, name: "gcd")
 
         let wv = WKWebView(frame: .zero, configuration: cfg)
-        wv.translatesAutoresizingMaskIntoConstraints = false
-        wv.navigationDelegate = self
-        wv.uiDelegate = self
-        wv.isOpaque = false
-        wv.backgroundColor = .black
-        wv.scrollView.backgroundColor = .black
-        wv.scrollView.contentInsetAdjustmentBehavior = .never
-        if #available(iOS 16.4, *) { wv.isInspectable = false }
+        configureWebView(wv)
         view.addSubview(wv)
         NSLayoutConstraint.activate([
             wv.topAnchor.constraint(equalTo: view.topAnchor),
@@ -35,90 +31,178 @@ final class WebViewController: UIViewController, WKUIDelegate, WKNavigationDeleg
             wv.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             wv.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
-        webView = wv
         bridge.webView = wv
+        bridge.hostController = self
+        webView = wv
 
-        wv.configuration.userContentController.add(bridge, name: "gcdlog")
-        let errJS = """
-        window.addEventListener('error',function(e){try{webkit.messageHandlers.gcdlog.postMessage('JS: '+(e.message||'')+' @ '+(e.filename||e.target&&e.target.src||'')+':'+(e.lineno||0))}catch(x){}},true);
-        window.addEventListener('unhandledrejection',function(e){try{webkit.messageHandlers.gcdlog.postMessage('Promise: '+String(e.reason&&e.reason.message||e.reason))}catch(x){}});
-        """
-        wv.configuration.userContentController.addUserScript(WKUserScript(source: errJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-
-        // Comprobar que g.dat existe y se descifra antes de cargar
-        do {
-            _ = try PackCrypto.openPath("index.html")
-        } catch {
-            showError("No se pudo abrir el contenido (g.dat): \(error)")
-            return
-        }
-        // Misma entrada que el APK (index + testsong dentro de g.dat)
         if let url = URL(string: "gcd://app/index.html") {
-            wv.load(URLRequest(url: url))
+            webView.load(URLRequest(url: url))
         }
     }
 
-    private func showError(_ msg: String) {
-        NSLog("[GCD] %@", msg)
-        let safe = msg.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
-        let html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>" +
-            "<body style='background:#111;color:#fff;font:16px -apple-system;padding:24px'>" +
-            "<h2 style='color:#ff5b84'>Chart Editor GCD V0.8.3 B1</h2><p>Error al cargar:</p><pre style='white-space:pre-wrap;color:#ffd27d'>" +
-            safe + "</pre></body></html>"
-        webView.loadHTMLString(html, baseURL: nil)
-    }
-
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        showError("Navegación: \(error.localizedDescription)")
-    }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        showError("Carga: \(error.localizedDescription)")
-    }
-
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if let url = URL(string: "gcd://app/index.html") { webView.load(URLRequest(url: url)) }
+    private func configureWebView(_ wv: WKWebView) {
+        wv.translatesAutoresizingMaskIntoConstraints = false
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        wv.isOpaque = false
+        wv.backgroundColor = .black
+        wv.scrollView.backgroundColor = .black
+        wv.scrollView.bounces = false
+        wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.allowsBackForwardNavigationGestures = false
+        if #available(iOS 16.4, *) { wv.isInspectable = false }
     }
 
     override var prefersStatusBarHidden: Bool { true }
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
     override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
+
+    // MARK: - Popups internos (Test Song) con muteo automático de música de fondo
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-            if url.scheme == "gcd" {
-                let child = WKWebView(frame: view.bounds, configuration: configuration)
-                child.navigationDelegate = self
-                child.uiDelegate = self
-                // Popup interno: cargar en el mismo webView (Test Song / playtest)
-                webView.load(navigationAction.request)
-                return nil
-            }
-            if let s = url.scheme, ["http","https"].contains(s) {
-                UIApplication.shared.open(url)
-            }
+        if let url = navigationAction.request.url,
+           let s = url.scheme?.lowercased(), ["http", "https"].contains(s) {
+            UIApplication.shared.open(url)
+            return nil
         }
-        return nil
+
+        // Mantener el mismo WKWebViewConfiguration para que window.opener y postMessage funcionen.
+        let container = UIView(frame: .zero)
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.backgroundColor = .black
+
+        let child = WKWebView(frame: .zero, configuration: configuration)
+        configureWebView(child)
+        container.addSubview(child)
+
+        // Botón cerrar (✕) arriba a la izquierda (Test Song reserva 50px en html.gcd-apk)
+        let closeBtn = UIButton(type: .system)
+        closeBtn.translatesAutoresizingMaskIntoConstraints = false
+        closeBtn.setTitle("✕", for: .normal)
+        closeBtn.setTitleColor(.white, for: .normal)
+        closeBtn.titleLabel?.font = .systemFont(ofSize: 18, weight: .bold)
+        closeBtn.backgroundColor = UIColor(white: 0.08, alpha: 0.78)
+        closeBtn.layer.cornerRadius = 18
+        closeBtn.layer.borderWidth = 1.2
+        closeBtn.layer.borderColor = UIColor(white: 1.0, alpha: 0.28).cgColor
+        closeBtn.accessibilityLabel = "Cerrar Test Song"
+        closeBtn.addTarget(self, action: #selector(closeTopPopup), for: .touchUpInside)
+        container.addSubview(closeBtn)
+
+        view.addSubview(container)
+        NSLayoutConstraint.activate([
+            container.topAnchor.constraint(equalTo: view.topAnchor),
+            container.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            container.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            child.topAnchor.constraint(equalTo: container.topAnchor),
+            child.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            child.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            child.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+
+            closeBtn.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor, constant: 8),
+            closeBtn.leadingAnchor.constraint(equalTo: container.safeAreaLayoutGuide.leadingAnchor, constant: 8),
+            closeBtn.widthAnchor.constraint(equalToConstant: 36),
+            closeBtn.heightAnchor.constraint(equalToConstant: 36)
+        ])
+
+        popups.append((container, child))
+        self.webView.evaluateJavaScript("window.GCDTestSongFondo&&window.GCDTestSongFondo.entrar()", completionHandler: nil)
+        return child
     }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        closePopup(webView)
+    }
+
+    @objc private func closeTopPopup() {
+        guard let last = popups.last else { return }
+        closePopup(last.webView)
+    }
+
+    private func closePopup(_ target: WKWebView) {
+        guard let idx = popups.firstIndex(where: { $0.webView === target }) else { return }
+        let entry = popups.remove(at: idx)
+        entry.webView.stopLoading()
+        entry.webView.loadHTMLString("", baseURL: nil)
+        entry.webView.navigationDelegate = nil
+        entry.webView.uiDelegate = nil
+        entry.container.removeFromSuperview()
+        if popups.isEmpty {
+            webView.evaluateJavaScript("window.GCDTestSongFondo&&window.GCDTestSongFondo.salir()", completionHandler: nil)
+        }
+    }
+
+    // MARK: - Navegación y enlaces externos
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else {
             decisionHandler(.allow); return
         }
-        if url.scheme == "gcd" {
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "gcd" || scheme == "about" || scheme == "blob" || scheme == "data" {
             decisionHandler(.allow); return
         }
-        if let host = url.host, host.contains("gamercb2026.github.io"),
-           url.path.hasPrefix("/Soporte-De-Errores") {
-            UIApplication.shared.open(url)
-            decisionHandler(.cancel); return
-        }
-        if let s = url.scheme, ["http","https"].contains(s) {
-            // Enlaces externos → Safari; el resto del contenido va por gcd://
+        if scheme == "http" || scheme == "https" {
             UIApplication.shared.open(url)
             decisionHandler(.cancel); return
         }
         decisionHandler(.allow)
+    }
+
+    // MARK: - Recuperación ante cierre de WebContent por poca memoria (iPhone 8 Plus)
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if webView !== self.webView {
+            closePopup(webView)
+            bridge.showToast("Test Song se cerró por poca memoria")
+            return
+        }
+        if let url = URL(string: "gcd://app/index.html") {
+            self.webView.load(URLRequest(url: url))
+        }
+    }
+
+    // MARK: - Diálogos JS (alert / confirm / prompt)
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        guard let presenter = topPresenter() else { completionHandler(); return }
+        let alert = UIAlertController(title: "Slice GCD", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+        presenter.present(alert, animated: true)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        guard let presenter = topPresenter() else { completionHandler(false); return }
+        let alert = UIAlertController(title: "Slice GCD", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in completionHandler(false) })
+        alert.addAction(UIAlertAction(title: "Aceptar", style: .default) { _ in completionHandler(true) })
+        presenter.present(alert, animated: true)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?, initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        guard let presenter = topPresenter() else { completionHandler(nil); return }
+        let alert = UIAlertController(title: "Slice GCD", message: prompt, preferredStyle: .alert)
+        alert.addTextField { tf in tf.text = defaultText }
+        alert.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "Aceptar", style: .default) { _ in
+            completionHandler(alert.textFields?.first?.text)
+        })
+        presenter.present(alert, animated: true)
+    }
+
+    private func topPresenter() -> UIViewController? {
+        var vc: UIViewController? = self
+        while let presented = vc?.presentedViewController {
+            vc = presented
+        }
+        return vc
     }
 }
