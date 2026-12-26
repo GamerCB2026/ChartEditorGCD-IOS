@@ -77,8 +77,8 @@ enum PackCrypto {
         var map: [String: String] = [:]
         if let listURL = Bundle.main.url(forResource: "tsbin", withExtension: "lst"),
            let text = try? String(contentsOf: listURL, encoding: .utf8) {
-            for rawLine in text.split(whereSeparator: .isNewline) {
-                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            for rawLine in text.components(separatedBy: CharacterSet.newlines) {
+                let line = rawLine.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
                 if !line.isEmpty {
                     map[line.lowercased()] = line
                 }
